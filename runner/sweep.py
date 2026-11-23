@@ -243,6 +243,19 @@ def enqueue_is_benign(output):
     return any(b in low for b in ENQUEUE_BENIGN)
 
 
+def behind_base(head, base_branch):
+    """Commits on the base branch's CURRENT tip that `head` lacks.
+
+    A PR's `baseRefOid` is the base tip GitHub recorded when the PR's head was last pushed, not the
+    branch's tip now, so comparing against it reads 0 for a PR that main has since moved past. The
+    escalation below would then flag a stale PR "not behind main" for a human instead of updating it
+    onto main. Compare against the branch itself instead; the merge base used for review binding
+    still comes from `baseRefOid`.
+    """
+    cmp = gh_json(["api", f"/repos/{REPO}/compare/{base_branch}...{head}?per_page=1"]) or {}
+    return int(cmp.get("behind_by") or 0)
+
+
 def decide_action(*, merge_ok, in_queue, evictions_at_head, behind, escalate=EVICT_ESCALATE):
     """Pure policy: given the merge gate's verdict and the PR's queue history, what should the sweep do?
     Returns (action, reason) with action in {skip, enqueue, update_branch, flag}.
@@ -902,7 +915,7 @@ def main():
                 continue
             if not decision["merge"]:
                 continue   # not green at head / not TauCeti-only — the normal gate would not merge it
-            behind = int((cmp or {}).get("behind_by") or 0)
+            behind = behind_base(head, v.get("baseRefName") or "main")
             head_dt = parse_ts((gh_json(["api", f"/repos/{REPO}/commits/{head}"]) or {})
                                .get("commit", {}).get("committer", {}).get("date"))
             tl = gh_jsonl(["api", "--paginate", f"/repos/{REPO}/issues/{n}/timeline?per_page=100",

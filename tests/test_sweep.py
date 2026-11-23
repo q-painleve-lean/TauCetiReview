@@ -735,6 +735,8 @@ def test_merge_base_is_rechecked_right_before_enqueue():
             return [{"number": 1, "isDraft": False, "labels": []}]
         if args[:2] == ["pr", "view"]:
             return view
+        if "/compare/main..." in args[1]:
+            return {"behind_by": 0}   # behind_base: against the branch tip, no merge base consumed
         if "/compare/" in args[1]:
             return {"behind_by": 0, "merge_base_commit": {"sha": merge_bases.pop(0) or None}}
         if "/commits/" in args[1]:
@@ -813,6 +815,22 @@ def test_same_repo_updates_keep_real_errors_visible():
         assert not sweep.recover_branch(1, "a" * 40, None, [])
         update.assert_not_called()
 
+
+def test_behind_base_compares_with_the_current_branch_tip():
+    # baseRefOid is stale after main moves; the escalation must see how far main has moved since.
+    original = sweep.gh_json
+    calls = []
+    try:
+        def fake(args):
+            calls.append(args)
+            return {"behind_by": 7, "ahead_by": 4}
+        sweep.gh_json = fake
+        assert sweep.behind_base("a" * 40, "main") == 7
+        assert calls == [["api", f"/repos/{sweep.REPO}/compare/main...{'a' * 40}?per_page=1"]]
+        sweep.gh_json = lambda _args: None
+        assert sweep.behind_base("a" * 40, "main") == 0
+    finally:
+        sweep.gh_json = original
 
 def run():
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
