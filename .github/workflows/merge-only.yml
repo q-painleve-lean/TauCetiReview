@@ -178,6 +178,11 @@ jobs:
           # This pinned action discovers permission inputs from the environment.
           INPUT_PERMISSION-ACTIONS-VARIABLES: read
 
+      - name: Record this App's login for its own comments and queue removals
+        env:
+          APP_SLUG: ${{ steps.merge_token.outputs.app-slug }}
+        run: if [ -n "$APP_SLUG" ]; then echo "RESERVATION_ACTOR=$APP_SLUG" >> "$GITHUB_ENV"; fi
+
       - name: Read the live merge backend
         id: backend
         env:

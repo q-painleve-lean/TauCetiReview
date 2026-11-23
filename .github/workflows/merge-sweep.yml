@@ -115,6 +115,11 @@ jobs:
 
       # This cache only orders observations. An outage or malformed checkpoint
       # must never prevent the shared policy from publishing current decisions.
+      - name: Record this App's login for its own comments and queue removals
+        env:
+          APP_SLUG: ${{ steps.merge_token.outputs.app-slug }}
+        run: if [ -n "$APP_SLUG" ]; then echo "RESERVATION_ACTOR=$APP_SLUG" >> "$GITHUB_ENV"; fi
+
       - name: Restore sweep progress
         uses: actions/cache/restore@v4
         continue-on-error: true

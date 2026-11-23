@@ -4,6 +4,7 @@ Importing this module reads no configuration, opens no files and runs no subproc
 Callers supply the trusted project configuration and fresh, head-bound source evidence.
 """
 import json
+import os
 import re
 
 
@@ -58,6 +59,17 @@ def with_phased_rubrics(rubrics, repo, pr):
     return rubrics
 
 
+def recovery_authors():
+    """Logins whose recovery comments are trusted: Tau Ceti's automation, plus the App this runner
+    acts as (RESERVATION_ACTOR, its slug), so a downstream sweep recognizes its own earlier request
+    instead of posting it again on every run."""
+    own = os.environ.get("RESERVATION_ACTOR", "").strip()
+    authors = {"tauceti-review-bot[bot]", "tau-ceti-bors[bot]"}
+    if own:
+        authors.add(own if own.endswith("[bot]") else own + "[bot]")
+    return authors
+
+
 def rebase_request_heads(comments, *, stalled=False):
     """Existing trusted, head-bound recovery holds, shared by sweep and service intake.
 
@@ -65,9 +77,9 @@ def rebase_request_heads(comments, *, stalled=False):
     of review scoreboards. Accept the sweep's compact comment shape or raw REST issue comments.
     """
     marker = STALLED_MARKER_RE if stalled else REBASE_MARKER_RE
+    authors = recovery_authors()
     return {head for c in comments
-            if (c.get("author") or (c.get("user") or {}).get("login"))
-               in {"tauceti-review-bot[bot]", "tau-ceti-bors[bot]"}
+            if (c.get("author") or (c.get("user") or {}).get("login")) in authors
             and (c.get("body") or "").startswith("Merge-queue recovery for head `")
             for head in marker.findall(c.get("body") or "")}
 

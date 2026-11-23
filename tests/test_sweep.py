@@ -832,6 +832,37 @@ def test_behind_base_compares_with_the_current_branch_tip():
     finally:
         sweep.gh_json = original
 
+def test_a_downstream_sweep_recognizes_its_own_recovery_requests():
+    # Without its own App's login the sweep re-posted the same request on every run.
+    import admission_policy
+    head = "b" * 40
+    body = f"Merge-queue recovery for head `{head[:7]}`: x\n\n<!--tauceti-merge-stalled:v1 {head}-->"
+    comments = [{"author": "example-automation[bot]", "body": body}]
+    original = os.environ.get("RESERVATION_ACTOR")
+    try:
+        os.environ.pop("RESERVATION_ACTOR", None)
+        assert admission_policy.rebase_request_heads(comments, stalled=True) == set()
+        os.environ["RESERVATION_ACTOR"] = "example-automation"
+        assert admission_policy.rebase_request_heads(comments, stalled=True) == {head}
+        assert "tauceti-review-bot[bot]" in admission_policy.recovery_authors()
+    finally:
+        if original is None:
+            os.environ.pop("RESERVATION_ACTOR", None)
+        else:
+            os.environ["RESERVATION_ACTOR"] = original
+
+
+def test_sweep_workflows_record_their_own_app_login():
+    root = pathlib.Path(__file__).resolve().parent.parent / ".github/workflows"
+    for name in ("merge-sweep.yml", "merge-only.yml"):
+        text = (root / name).read_text()
+        mint = text.index("uses: actions/create-github-app-token@")
+        following = text[mint:].split("\n      - name: ", 2)[1]   # the step right after the mint
+        assert following.startswith("Record this App's login"), name
+        assert "APP_SLUG: ${{ steps.merge_token.outputs.app-slug }}" in following, name
+        assert 'echo "RESERVATION_ACTOR=$APP_SLUG"' in following, name
+
+
 def run():
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     for t in tests:
