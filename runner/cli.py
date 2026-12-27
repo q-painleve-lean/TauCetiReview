@@ -153,7 +153,7 @@ def prepare_qpainleve_reuse(repo, rubrics, work):
         raise ValueError("QPainleve reuse requires one exact TauCetiProject/TauCeti pin")
     rev = pins[0]["rev"]
     with preparation_step(f"Tau Ceti source @ {rev[:12]}"):
-        repository_diff.git_diff(url, rev, rev, source_dir=work / "upstream",
+        repository_diff.git_diff(url, rev, rev, source_dir=work / "dependencies",
                                  cache_dir=CACHE_DIR / "git/qpainleve-tauceti", fetch_limit=None)
 
 

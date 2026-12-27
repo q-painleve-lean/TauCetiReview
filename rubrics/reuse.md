@@ -9,7 +9,7 @@ A new declaration that a located existing declaration directly replaces should r
 
 Run each of these searches. Choose relevant search terms and grep to verify.
 For QPainleve, search `./code/QPainleve/`, the pinned Tau Ceti dependency in
-`./upstream/`, and Mathlib in `./mathlib/` when available. Apply the same duplication
+`./dependencies/`, and Mathlib in `./mathlib/` when available. Apply the same duplication
 criteria to all three. For other projects, search `.lake/packages/mathlib` and `TauCeti/`.
 
 - For each new declaration, search for an existing one with the same content.

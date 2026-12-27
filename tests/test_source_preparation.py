@@ -53,8 +53,10 @@ def test_qpainleve_reuse_stages_only_the_pinned_upstream():
 
         with patch.object(cli, 'CACHE_DIR', work / 'cache'), patch.object(pr_diff, 'git_diff', local):
             cli.prepare_qpainleve_reuse(repo, '', work)
-        assert (work / 'upstream/TauCeti/Gone.lean').is_file()
-        assert not (work / 'upstream/.git').exists()
+        assert (work / 'dependencies/TauCeti/Gone.lean').is_file()
+        assert not (work / 'dependencies/.git').exists()
+        cli.publication.cleanup_inputs(work)
+        assert not (work / 'dependencies').exists()
 
 
 def test_same_fetch_supplies_exact_patch_paths_and_source():
