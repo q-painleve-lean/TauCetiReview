@@ -16,18 +16,21 @@ if os.environ.get("TAUCETI_CONF") or any(arg == "--conf" or arg.startswith("--co
     bootstrap()
 
 import archive
+import quality_pass_comments
+import roadmap_reports
+import target_coverage
 from dataclasses import dataclass, field
 
 from ledger import Ledger
-from handoff import (DEFAULT_RUBRICS, can_reuse_completed_review, has_unhandled_contest,
-                     rubrics_for, thread_action_rubrics)
-from pricing import CLAUDE_MODEL, CODEX_FALLBACK_MODEL, CODEX_MODEL, KIRO_MODEL, OPENROUTER_MODELS, PRICES_SHA, SONNET_MODEL, sum_usage, warn_unpriced
+from handoff import (DEFAULT_RUBRICS, can_reuse_completed_review, clauses_for,
+                     has_unhandled_contest, rubrics_for, thread_action_rubrics)
+from pricing import AGY_MODEL, CLAUDE_EFFORT, CLAUDE_MODEL, CODEX_EFFORT, CODEX_FALLBACK_MODEL, CODEX_MODEL, KIRO_EFFORT, KIRO_MODEL, OPENROUTER_MODELS, PRICES_SHA, SONNET_MODEL, sum_usage, warn_unpriced
 # Re-exported for merge_from_scoreboard (changed_paths/decide_merge/DEFAULT_RUBRICS) and the price
 # tests, which read these as review.X — kept importable here though review.py no longer uses them.
 from pricing import PRICES, _PRICE_WINDOWS, dispatch_models  # noqa: F401
 from verdict import extract_verdict, has_new_contest, is_blocking, is_unresolved, newest_reply_id, overall_label, posts_review_thread, state_of, today
 from merge import changed_paths, decide_merge, read_paths
-from reviewers import configured_claude_access, build_prompt, ci_status_block, cleanup_rev_home, codex_model_unavailable, exact_kiro_model, reject_retired_opus, reviewer_env, run_claude, run_codex, run_kiro, run_pi, sweep_rev_homes
+from reviewers import configured_claude_access, build_prompt, ci_status_block, phased_clause_block, cleanup_rev_home, codex_model_unavailable, exact_agy_model, exact_effort, exact_kiro_model, reject_retired_opus, reviewer_env, run_agy, run_claude, run_codex, run_kiro, run_pi, sweep_rev_homes
 from casefile import (build_reactivation_block, carry_forward, normalize_finding_path, patch_digest,
                       pick_anchor, seed_stale_approvals, update_case_file)
 from render import meta_block, render_contest_reply, render_scoreboard, render_thread, rubrics_fingerprint, thread_meta
@@ -60,14 +63,22 @@ def public_record(value):
 # otherwise was raw provider text nobody may print. A named kind carries the diagnosis without the
 # payload. Ordered: the first pattern to match wins, so the specific precede `unknown`.
 _ERROR_KINDS = (
+    # The Anthropic API refuses an account with no credit left with HTTP 400 "Your credit balance is
+    # too low to access the Anthropic API"; Claude Code reports it as "Credit balance is too low".
+    # Nothing changes until the account is refilled, so it is a wait, never a review. Ahead of
+    # local_admission: a TauCetiWorker shim reports the same refusal as a local admission refusal.
+    ("credit_exhausted", re.compile(r"credit balance is too low", re.I)),
     ("local_admission", re.compile(r"^tauceti-local-admission:", re.M)),
     ("not_authenticated", re.compile(r"not logged in|/login|invalid authentication|unauthorized|401"
-                                     r"|token has been revoked|failed to authenticate", re.I)),
+                                     r"|token has been revoked|failed to authenticate"
+                                     r"|authentication required|not authenticated|\bsign in\b", re.I)),
     # The subscription CLIs report an exhausted plan as prose, with no status code anywhere:
     # "You've hit your session limit · resets 9:30pm (UTC)", "You've hit your weekly limit",
     # "You've hit your monthly spend limit". Every one of those is a wait, never a review.
     ("quota_exhausted", re.compile(r"hit your (?:session|weekly|monthly|usage)\b"
-                                   r"|usage limit reached|spend limit", re.I)),
+                                   r"|usage limit reached|spend limit|(?<!disk )quota exceeded|out of quota"
+                                   # Google APIs report an exhausted quota as gRPC status RESOURCE_EXHAUSTED (HTTP 429).
+                                   r"|\bRESOURCE_EXHAUSTED\b", re.I)),
     ("rate_limited", re.compile(r"rate limit|too many requests|429", re.I)),
     ("overloaded", re.compile(r"overloaded|service unavailable|\b(?:502|503|529)\b", re.I)),
     ("timed_out", re.compile(r"timed? ?out|deadline exceeded|\b504\b", re.I)),
@@ -77,7 +88,8 @@ _ERROR_KINDS = (
 
 # Kinds that mean "the provider could not serve ANY rubric right now", as opposed to "this rubric's
 # call went wrong". Every one of them will hit the next rubric identically, so the round is over.
-PROVIDER_DOWN_KINDS = frozenset({"not_authenticated", "quota_exhausted", "rate_limited", "local_admission"})
+PROVIDER_DOWN_KINDS = frozenset(
+    {"not_authenticated", "quota_exhausted", "credit_exhausted", "rate_limited", "local_admission"})
 
 # How many consecutive provider-down rubrics end the round. Two, not one: a single 401 can be a
 # token rotating under a long round, and the retry inside run_rubric already covers the blip. Two in
@@ -99,6 +111,7 @@ _PROVIDER_DOWN_PHRASE = {
     "local_admission": "local Claude admission is unavailable",
     "not_authenticated": "reviewer authentication failed",
     "quota_exhausted": "the provider's subscription window is exhausted",
+    "credit_exhausted": "the provider's API credit balance is exhausted",
     "rate_limited": "the provider is rate limiting this account",
     "provider_unavailable": "the review provider is unavailable",
 }
@@ -334,11 +347,16 @@ def render_thread_plan(candidates, ran, state_map, head, prov, paths, threads_di
         bpath = threads_dir / f"{rubric}.md"
         if posts_review_thread(s):
             bpath.write_text(render_thread(cf, prov=prov))
-            actions.append(
-                {"rubric": rubric, "action": "upsert", "required": True,
-                 "run_id": cf.get("run_id"), "body": str(bpath),
-                 "comment_id": (thread or {}).get("comment_id"),
-                 "path": pick_anchor(cf, fallback_path, set(paths_sorted))})
+            anchor = pick_anchor(cf, fallback_path, set(paths_sorted))
+            action = {"rubric": rubric, "action": "upsert", "required": True,
+                      "run_id": cf.get("run_id"), "body": str(bpath),
+                      "comment_id": (thread or {}).get("comment_id"), "path": anchor}
+            # A line a batched GitHub review may anchor the thread to, when it is an added line.
+            line = next((str(f.get("line")) for f in (cf.get("findings") or [])
+                         if f.get("file") == anchor and str(f.get("line")).isdigit()), None)
+            if line and int(line) > 0:
+                action["finding_line"] = int(line)
+            actions.append(action)
         elif s in ("green", "stale") and thread:
             bpath.write_text(f"<!--tauceti-rubric:{rubric}-->\n### ✅ {rubric} — now passing on "
                              f"`{head[:7]}`.\n\n"
@@ -351,10 +369,12 @@ def render_thread_plan(candidates, ran, state_map, head, prov, paths, threads_di
             rpath = threads_dir / f"{rubric}.reply.md"
             rpath.write_text(render_contest_reply(cf, head, prov,
                                                   answered_id=had_contest[rubric]))
+            # `clears`: the answer only confirms what the green scoreboard and the resolved
+            # thread already show, so a rate-limited forge may skip posting it.
             actions.append(
                 {"rubric": rubric, "action": "reply", "required": False,
                  "body": str(rpath), "in_reply_to": thread["comment_id"],
-                 "reply_dedupe": had_contest[rubric]})
+                 "reply_dedupe": had_contest[rubric], "clears": s == "green"})
     return actions
 
 
@@ -384,6 +404,8 @@ class RunContext:
     spent_today: float
     pr_state: dict = field(default_factory=dict)  # PR-level publication write-ahead marker
     codex_model_explicit: bool = False   # --codex-model was passed → honor the pin, skip auto-fallback
+    efforts: dict = field(default_factory=dict)  # provider -> reasoning effort requested of its CLI
+    quality_pass_context: str = ""       # reports from the PR's comments, for quality-pass only
     ran: list = field(default_factory=list)
     run_results: list = field(default_factory=list)
     # Consecutive provider-down ATTEMPTS per provider, and the kind each was last down for. Keyed by
@@ -421,6 +443,29 @@ class RunContext:
         return kinds.pop() if len(kinds) == 1 else "provider_unavailable"
 
 
+def phased_clauses_checked(a, rubric):
+    """The phased-in clauses of `rubric` that apply to this PR, and the runner's check for each that
+    has one. The description is read afresh on every run, so a reply round after a description-only
+    fix sees the description as it now is."""
+    clauses = clauses_for(rubric, a.repo, a.pr)
+    details = {}
+    if "roadmap-report" in clauses:
+        path = pathlib.Path(a.pr_desc_file) if a.pr_desc_file else None
+        body = (roadmap_reports.description_body(path.read_text())
+                if path and path.is_file() else None)
+        details["roadmap-report"] = roadmap_reports.summary(body)
+    return clauses, details
+
+
+def judge_fields(provider, model, effort):
+    """Who judged a run, as its result, case file and archive record keep it. The effort is the
+    level the runner asked the CLI for, not one it applied: a CLI may send a lower level than asked
+    without saying so. Claude Code 2.1.332 sends `high` for claude-sonnet-4-6 launched with
+    `--effort xhigh`, and its stream-json output names no level, so the level it applied is not
+    known here; the effort is kept, and shown, as requested."""
+    return {"provider": provider, "model": model, "requested_effort": effort}
+
+
 def run_rubric(ctx, rubric):
     """Review one rubric: build the prompt, dispatch the (pinned or drawn) reviewer with one retry,
     parse the verdict from behind the one-time marker, archive + persist, and fold into the case
@@ -448,15 +493,23 @@ def run_rubric(ctx, rubric):
     marker = "TAUCETI-VERDICT-" + secrets.token_hex(12)  # one-time, unforgeable channel
     is_reply = (a.mode == "reply" and rubric == a.reply_rubric)
     reblock = build_reactivation_block(cf_prev, reply_text if is_reply else None)
+    if rubric == quality_pass_comments.RUBRIC:
+        reblock = ctx.quality_pass_context + reblock
     # base_context is the same for every rubric of the round, so its prompt prefix can be cached;
-    # the reactivation block is per-rubric and goes after the rubric text.
-    prompt = build_prompt(pathlib.Path(a.rubrics_dir), rubric, base_context, marker, reblock)
+    # the phased-in clauses and the reactivation block are per-rubric and go after the rubric text.
+    clauses = phased_clause_block(*phased_clauses_checked(a, rubric))
+    asked, unasked = (target_coverage.plan(a.pr_desc_file) if rubric == target_coverage.RUBRIC
+                      else ([], []))
+    author = target_coverage.pr_author(a.pr_desc_file) if asked or unasked else None
+    clauses += target_coverage.prompt_block(asked, unasked)
+    prompt = build_prompt(pathlib.Path(a.rubrics_dir), rubric, base_context, marker, clauses + reblock)
     # Pin the provider to whoever first reviewed this rubric, so a follow-up audits its own
     # prior finding (and an author can't shop for a softer model); else roll at random over
     # the available providers. A pinned provider that is no longer available is re-drawn.
     provider = (cf_prev.get("provider") if cf_prev and cf_prev.get("provider") in providers
                 else random.choice(providers))
     fn, model = runners[provider]
+    effort = ctx.efforts.get(provider)
     started_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     attempts, t0 = [], time.monotonic()
 
@@ -464,7 +517,7 @@ def run_rubric(ctx, rubric):
         t = time.monotonic()
         env, rev_home = reviewer_env(provider, keys, subscription)
         try:
-            r = fn(prompt, a.tool_cwd, model, env)
+            r = fn(prompt, a.tool_cwd, model, env, **({"effort": effort} if effort else {}))
         finally:
             cleanup_rev_home(rev_home)   # throwaway HOME, one per attempt — don't accumulate
         # Keep each attempt's execution facts: the retry path returns only the last result, but the
@@ -524,7 +577,7 @@ def run_rubric(ctx, rubric):
     rid = hashlib.sha256("|".join(
         [a.repo, str(a.pr), head, rubric, model, rubrics_version, started_at]
     ).encode()).hexdigest()[:6]
-    res.update(provider=provider, model=model, rubric=rubric,
+    res.update(**judge_fields(provider, model, effort), rubric=rubric,
                run_id=(f"r-{started_at.translate(str.maketrans('', '', '-:'))}"
                        f"-{a.pr}-{rubric}-{rid}"),
                started_at=started_at, duration_s=round(time.monotonic() - t0, 1),
@@ -540,6 +593,7 @@ def run_rubric(ctx, rubric):
     # Normalize finding file paths to PR-relative (strip the reviewer-workspace prefix) so the
     # rendered locations and the thread anchor are valid PR paths.
     vo = res.get("verdict_obj")
+    target_coverage.apply(vo, asked)
     for fnd in (vo.get("findings") or []) if vo else []:
         if fnd.get("file"):
             fnd["file"] = normalize_finding_path(fnd["file"], a.code_path)
@@ -564,7 +618,7 @@ def run_rubric(ctx, rubric):
             "cli_sha": prov.get("cli_sha"), "cli_dirty": prov.get("cli_dirty"),
             "rubrics_drift": prov.get("rubrics_drift"),
             "rubrics_published": prov.get("rubrics_published"),
-            "provider": provider, "model": model, "mode": a.mode, "auth": a.auth,
+            **judge_fields(provider, model, effort), "mode": a.mode, "auth": a.auth,
             "ci": bool(os.environ.get("GITHUB_ACTIONS")) or None,
             "prompt_sha256": res["prompt_sha256"],
             "diff_sha256": prov.get("diff_sha256"),
@@ -586,6 +640,9 @@ def run_rubric(ctx, rubric):
             "verdict": vo.get("verdict") or "error",
             "error_kind": res.get("error_kind"),
             "summary": vo.get("summary"), "findings": vo.get("findings") or [],
+            "coverage": target_coverage.records(asked, unasked, res.get("verdict_obj"), res, head,
+                                                a.submitted_by, author) or None,
+            "coverage_answers": target_coverage.archive_answers(vo, asked) or None,
             "fidelity": "exact",
         }
         try:
@@ -595,6 +652,13 @@ def run_rubric(ctx, rubric):
             print(f"WARNING: archive write failed for {rubric}: {e}", file=sys.stderr)
     cf = update_case_file(state_map, rubric, res, head, ctx.prov.get("patch_digest"),
                           ctx.rubrics_version)
+    if rubric == target_coverage.RUBRIC:
+        coverage = target_coverage.records(asked, unasked, res.get("verdict_obj"), res, head,
+                                           a.submitted_by, author)
+        if coverage:
+            cf["coverage"] = coverage
+        else:
+            cf.pop("coverage", None)
     # PR-level write-ahead marker for the final scoreboard. The case-file marker protects adverse
     # thread publication; this also covers an all-green run whose scoreboard POST/PATCH is
     # interrupted. The trusted poster clears it only after the current-head scoreboard lands.
@@ -763,9 +827,17 @@ def main():
                          "used as chosen.")
     ap.add_argument("--kiro-model", default=KIRO_MODEL,
                     help=f"exact Kiro reviewer model (default: {KIRO_MODEL}); Kiro is explicit-only")
+    ap.add_argument("--agy-model", default=AGY_MODEL,
+                    help=f"exact Antigravity reviewer model (default: {AGY_MODEL}); agy is explicit-only")
+    ap.add_argument("--claude-effort", default=CLAUDE_EFFORT,
+                    help=f"reasoning effort of the direct-Claude and sonnet reviewers (default: {CLAUDE_EFFORT})")
+    ap.add_argument("--codex-effort", default=CODEX_EFFORT,
+                    help=f"reasoning effort of the codex reviewer (default: {CODEX_EFFORT})")
+    ap.add_argument("--kiro-effort", default=KIRO_EFFORT,
+                    help=f"reasoning effort of the Kiro reviewer (default: {KIRO_EFFORT})")
     ap.add_argument("--providers", default="claude,codex",
                     help="comma-separated reviewers to draw from: claude, codex, and any "
-                         "Kiro (explicit-only), and any OpenRouter model in OPENROUTER_MODELS "
+                         "Antigravity agy (explicit-only), Kiro (explicit-only), and any OpenRouter model in OPENROUTER_MODELS "
                          "(deepseek, minimax — via the `pi` "
                          "agent, needs OPENROUTER_API_KEY). A rubric's prior provider is kept only "
                          "if still listed; otherwise it is re-drawn from this set")
@@ -814,7 +886,10 @@ def main():
     a = ap.parse_args()
     try:
         a.kiro_model = exact_kiro_model(a.kiro_model)
+        a.agy_model = exact_agy_model(a.agy_model)
         reject_retired_opus(a.claude_model)
+        a.claude_effort, a.codex_effort, a.kiro_effort = (
+            exact_effort(e) for e in (a.claude_effort, a.codex_effort, a.kiro_effort))
     except ValueError as e:
         sys.exit(str(e))
 
@@ -822,6 +897,8 @@ def main():
         ap.error("--require-claude-config-file requires --auth subscription")
     # An explicit unusable file must not fail halfway through a mixed-provider paid round.
     selected_providers = {p.strip() for p in a.providers.split(",")}
+    if a.auth != "subscription" and a.mode not in ("init", "merge") and "agy" in selected_providers:
+        sys.exit("agy reviewer requires --auth subscription")
     if a.auth == "subscription" and a.mode not in ("init", "merge") and selected_providers & {"claude", "sonnet"}:
         if a.require_claude_config_file and not os.environ.get("CLAUDE_CONFIG_DIR", "").strip():
             os.environ["CLAUDE_CONFIG_DIR"] = str(pathlib.Path.home() / ".claude")
@@ -979,12 +1056,18 @@ def main():
     # the seeded ones once the PR is otherwise clean, exactly as if it had made them itself.
     if (a.mode in ("commit", "reply") and not a.shadow and not handoff_board and a.prior_scoreboard_json
             and pathlib.Path(a.prior_scoreboard_json).exists()):
-        seeded = seed_stale_approvals(state_map, prior_board, candidates)
+        seeded = seed_stale_approvals(state_map, prior_board, candidates, head, a.merge_base_sha)
         if seeded:
             prov["seeded_rubrics"] = ",".join(seeded)
             src = state_map[seeded[0]]["imported_from"]
-            print(f"[seed] {', '.join(seeded)}: approved in {src.get('by') or 'another'}'s review of "
-                  f"{(src.get('head_sha') or '')[:9]}; shown as stale, re-run before merge.")
+            current = [r for r in seeded if state_map[r].get("approved_sha") == head]
+            stale = [r for r in seeded if r not in current]
+            if current:
+                print(f"[seed] {', '.join(current)}: approved at this head in {src.get('by') or 'another'}'s "
+                      "review; kept as approved, not re-run.")
+            if stale:
+                print(f"[seed] {', '.join(stale)}: approved in {src.get('by') or 'another'}'s review of "
+                      f"{(src.get('head_sha') or '')[:9]}; shown as stale, re-run before merge.")
 
     # Fold author replies gathered from the PR's rubric threads into each rubric's case file, so a
     # re-run sees the author's contest (untrusted argument) and re-adjudicates against it. Replaces
@@ -1134,10 +1217,13 @@ def main():
     outdir = store / "reviews" / str(a.pr) / str(round_num)
     outdir.mkdir(parents=True, exist_ok=True)
     runners = {"claude": (run_claude, a.claude_model), "codex": (run_codex, a.codex_model or CODEX_MODEL),
+               "agy": (run_agy, a.agy_model),
                "kiro": (run_kiro, a.kiro_model),
                # sonnet is the same claude CLI runner pinned to Sonnet — a cheaper claude-family
                # A/B arm, selected explicitly (never auto-drawn) via --reviewer sonnet.
                "sonnet": (run_claude, SONNET_MODEL)}
+    efforts = {"claude": a.claude_effort, "sonnet": a.claude_effort, "codex": a.codex_effort,
+               "kiro": a.kiro_effort}
     # Every OpenRouter model is the same run_pi runner, differing only by model id.
     for name, mid in OPENROUTER_MODELS.items():
         runners[name] = (run_pi, mid)
@@ -1148,20 +1234,22 @@ def main():
     # Fail before spending if any provider we'll actually dispatch has an unpriced model. Include the
     # codex fallback (the seamless Sol->Terra downgrade in run_one can route to it) so an unpriced
     # fallback is caught here, not mid-round.
-    # Kiro's subscription CLI exposes neither token counts nor a per-call USD
-    # price. It is deliberately recorded at $0 rather than assigned a fictional
-    # API price, so arbitrary exact Kiro model pins do not belong in this guard.
-    dispatchable = {runners[p][1] for p in providers if p != "kiro"}
+    # Kiro and Antigravity are subscription CLIs, deliberately unpriced rather than assigned fictional
+    # API rates, so arbitrary exact model pins do not belong in this guard.
+    dispatchable = {runners[p][1] for p in providers if p not in ("kiro", "agy")}
     if "codex" in providers:
         dispatchable.add(CODEX_FALLBACK_MODEL)
     warn_unpriced(dispatchable)
     stopped, halted = None, None
     ctx = RunContext(a=a, state_map=state_map, pr_state=pr_state,
                      reply_text=reply_text, base_context=base_context,
-                     head=head, providers=providers, runners=runners, keys=keys,
+                     head=head, providers=providers, runners=runners, efforts=efforts, keys=keys,
                      subscription=subscription, rubrics_version=rubrics_version, round_num=round_num,
                      prov=prov, diff_full=diff_full, outdir=outdir, day=day, ledger=led,
-                     spent_today=spent_today, codex_model_explicit=a.codex_model is not None)
+                     spent_today=spent_today, codex_model_explicit=a.codex_model is not None,
+                     quality_pass_context=quality_pass_comments.prompt_block(
+                         quality_pass_comments.read(quality_pass_comments.beside(a.pr_desc_file))
+                         if a.pr_desc_file else None))
 
     # The case files as they stood before any rubric ran, for withhold_crashed_round to roll back.
     before_round = copy.deepcopy(state_map)

@@ -26,6 +26,7 @@ import atexit
 import contextlib
 import errno
 import hashlib
+import ipaddress
 import json
 import os
 import pathlib
@@ -36,19 +37,22 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 import uuid
 
-from tauceti_tools.forge import ForgeError
-from tauceti_tools.review_source import source_for
+from tauceti_tools.forge import GITHUB, ForgeError, RepositoryRef
+from tauceti_tools.review_source import GitHubReviewSource, source_for
 
 try:
     from . import pr_diff as repository_diff
-    from . import source_cache, source_tree, publication
-    from .admission_policy import comment_id
+    from . import quality_pass_comments, source_cache, source_tree, publication, target_coverage
+    from . import signers as scoreboard_signers
+    from .admission_policy import ANYONE, comment_id, signed, with_phased_rubrics
 except ImportError:
     import pr_diff as repository_diff
-    import source_cache, source_tree, publication
-    from admission_policy import comment_id
+    import quality_pass_comments, source_cache, source_tree, publication, target_coverage
+    import signers as scoreboard_signers
+    from admission_policy import ANYONE, comment_id, signed, with_phased_rubrics
 
 # review.py's abort status when the provider itself is unusable. Duplicated rather than imported:
 # this CLI drives the engine as a subprocess and never imports it (the engine's modules use flat
@@ -109,7 +113,8 @@ def need(tool, hint):
 
 
 def stage_tree(src, dst, *, ignore_extra=()):
-    """Copy a pre-staged input tree (roadmap / Mathlib) into the workspace. symlinks=True so a symlink
+    """Stage a pre-staged input tree (roadmap / Mathlib) into the workspace: read-only files (the host's
+    immutable snapshots) are hard-linked, others copied (runner/source_tree.py). symlinks=True so a symlink
     in the staged tree is copied AS a symlink, never dereferenced — a malicious/stray link can't pull
     host files into the reviewer workspace (and transcripts). Skip .git and heavy non-source dirs so a
     plain dev checkout doesn't blow disk/time. Fail loudly instead of tracebacking."""
@@ -226,6 +231,96 @@ def gh_json(repo, pr, fields):
         raise repository_diff.PreparationUnavailable(f"PR metadata unavailable ({type(error).__name__})") from error
 
 
+def quality_pass_applies(a):
+    """Whether this review may run `quality-pass` on a GitHub PR: the rubric is asked for, or the
+    review policy phases it in for this PR. Only then are the author's comments read for it."""
+    asked = [r.strip() for r in (a.rubrics or "").split(",") if r.strip()]
+    wanted = (quality_pass_comments.RUBRIC in asked if asked
+              else quality_pass_comments.RUBRIC in with_phased_rubrics(
+                  json.loads(os.environ.get("TAUCETI_RUBRICS", "[]") or "[]"), a.repo, a.pr))
+    return wanted and isinstance(review_source(a.repo), GitHubReviewSource) and bool(
+        re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", str(a.repo)))
+
+
+def write_quality_pass_comments(repo, pr, pr_desc_file):
+    """Write the quality-pass reports posted in the PR's comments beside `pr_desc_file`
+    (runner/quality_pass_comments.py). A failed fetch is a preparation failure, as for the PR
+    metadata: without the comments, a PR whose report is in one would be judged to have none."""
+    try:
+        edited, found = quality_pass_comments.fetch_github(repo, int(pr))
+    except (RuntimeError, ValueError, TypeError, OSError, subprocess.TimeoutExpired) as error:
+        raise repository_diff.PreparationUnavailable(
+            f"PR comments unavailable ({type(error).__name__})") from error
+    quality_pass_comments.write(quality_pass_comments.beside(pr_desc_file), edited, found)
+    if found:
+        print(f"quality-pass: {len(found)} report(s) found in the PR's comments", file=sys.stderr)
+
+
+def roadmap_git(directory):
+    """git in a roadmap clone, through the preparation transport; stdout as text."""
+    return lambda *args: run(["git", "-C", str(directory), *args], quiet=True, preparation=True).stdout
+
+
+def staged_main(staged, repo):
+    """The ref of the canonical roadmap's main in a staged roadmap checkout: `main` of a remote
+    every URL of which names `repo` on GitHub (`RepositoryRef.matches_remote`), as last fetched;
+    None when the checkout has none."""
+    git = roadmap_git(staged)
+    try:
+        canonical = RepositoryRef(GITHUB, repo)
+        names = git("remote").split()
+    except (ValueError, RuntimeError, OSError):
+        return None
+    for name in names:
+        try:
+            # get-url applies `insteadOf`, so this is the URL a fetch used. An SSH host alias can
+            # name any server, so it does not identify the canonical repository.
+            urls = git("remote", "get-url", "--all", name).splitlines()
+        except (RuntimeError, OSError):
+            continue
+        if not urls or not all(canonical.matches_remote(url) for url in urls):
+            continue
+        ref = f"refs/remotes/{name}/main"
+        try:
+            git("rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")
+            return ref
+        except (RuntimeError, OSError):
+            continue
+    return None
+
+
+def roadmap_mains(a, tmp):
+    """Where target_coverage.prepare reads the roadmap's main, best first: the main a staged Git
+    checkout last fetched from the canonical roadmap, then a commits-only clone of the canonical
+    roadmap's default branch, cloned only when a marker's commit is not in the former."""
+    staged = pathlib.Path(a.roadmap_dir).resolve() if a.roadmap_dir else None
+    ref = staged_main(staged, a.roadmap_repo) if staged and (staged / ".git").exists() else None
+    if ref:
+        yield roadmap_git(staged), ref, False
+    clone = pathlib.Path(tmp) / "roadmap"
+    try:
+        run(["git", "clone", "-q", "--filter=tree:0", "--no-checkout", "--single-branch",
+             f"https://github.com/{a.roadmap_repo}", str(clone)], preparation=True)
+    except (RuntimeError, OSError) as error:
+        print(f"target coverage: roadmap history unavailable ({type(error).__name__})",
+              file=sys.stderr)
+    yield roadmap_git(clone), "HEAD", True
+
+
+def prepare_target_sections(body, a, work, author=None):
+    """For a description with a full target marker, write each marker's roadmap files at its commit
+    into the workspace and their index beside the PR description (runner/target_coverage.py). A
+    commit counts as on the roadmap's main only by the canonical roadmap's main (`roadmap_mains`),
+    never by what a staged checkout has at HEAD. Nothing here fails the review: what cannot be read
+    is recorded as not compared, with the reason."""
+    if not target_coverage.full_markers(body):
+        return
+    with tempfile.TemporaryDirectory(prefix="tauceti-roadmap-history-") as tmp:
+        index = target_coverage.prepare(body, roadmap_mains(a, tmp), work, work, author)
+    for line in target_coverage.summary(index):
+        print(line, file=sys.stderr)
+
+
 def ci_build_status(meta, head):
     """Assert a green build only for the reviewed head, across both GitHub status formats.
 
@@ -269,22 +364,188 @@ def merge_base_sha(repo, base, head, number=None):
         raise repository_diff.PreparationUnavailable(f"PR comparison unavailable ({type(error).__name__})") from error
 
 
-def prepare_review_source(repo, head, merge_base, work):
+def head_repository_url(source, number, head):
+    """The clone URL of a PR's head repository on the same forge, when it is not the base.
+
+    A fork PR's head is in the base repository only through `refs/pull/N/head`, which Forgejo
+    writes when the fork branch is pushed and can lack (a restored repository lost them for fork
+    PRs). The fork branch still reaches the head and, as its ancestor, the merge base. None when
+    the PR has moved, has no separate head repository, or names one this forge cannot hold."""
+    if number is None:
+        return None
+    try:
+        row = source.pull(int(number))
+    except (ForgeError, OSError, subprocess.TimeoutExpired) as error:
+        raise repository_diff.PreparationUnavailable(f"PR metadata unavailable ({type(error).__name__})") from error
+    side = row.get("head") if isinstance(row, dict) else None
+    if not isinstance(side, dict) or side.get("sha") != head:
+        return None
+    name = (side.get("repo") or {}).get("full_name") if isinstance(side.get("repo"), dict) else None
+    if not isinstance(name, str):
+        return None
+    try:
+        fork = RepositoryRef(source.repository.forge, name)
+    except ValueError:
+        return None
+    return None if fork.key == source.repository.key else fork.clone_url
+
+
+def unreachable_head(error, head):
+    return head in str(error) and re.search(r"not our ref|unadvertised object", str(error), re.I) is not None
+
+
+def prepare_review_source(repo, head, merge_base, work, number=None, shared_trees=None):
     """One endpoint fetch supplies the canonical patch and exact source, without history.
+
+    The base repository is tried first. When it cannot serve the head commit of PR `number`,
+    the same exact commits are fetched from the PR's head repository instead.
+
+    `shared_trees` is the host's source cache directory: files the head shares with a published
+    read-only tree snapshot there are hard-linked rather than written (runner/tree_snapshots.py).
 
     Returns the PR-level diff guards this exact diff fails (see `diff_guard_violations`)."""
     if not all(isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha) for sha in (head, merge_base)):
         raise RuntimeError("invalid review comparison identity")
     source = review_source(repo)
+    try:
+        return _prepare_review_source(source, source.repository.clone_url, head, merge_base, work,
+                                      shared_trees=shared_trees)
+    except RuntimeError as error:
+        if not unreachable_head(error, head):
+            raise
+        remote = head_repository_url(source, number, head)
+        if remote is None:
+            raise
+        print(f"PR #{number} head {head[:12]} is not in the base repository; fetching it from {remote}",
+              file=sys.stderr)
+        return _prepare_review_source(source, remote, head, merge_base, work, shared_trees=shared_trees)
+
+
+_BUBBLE_PRIVATE_NETS = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("fc00::/7"),
+)
+
+
+def _parse_bubble_proxy_url(raw_url, *, expected_path):
+    """Return validated ``(host_str, port, netloc_key)`` for a local/private HTTP proxy URL, else None."""
+    try:
+        parsed = urllib.parse.urlsplit(raw_url)
+    except ValueError:
+        return None
+    if parsed.scheme != "http" or parsed.username is not None or parsed.password is not None:
+        return None
+    if parsed.query or parsed.fragment or parsed.path != expected_path:
+        return None
+    host = parsed.hostname
+    if not host:
+        return None
+    try:
+        ip = ipaddress.ip_address(host)
+        port = parsed.port
+    except ValueError:
+        return None
+    if not (ip.is_loopback or any(ip in net for net in _BUBBLE_PRIVATE_NETS)) or port is None or not (1 <= port <= 65535):
+        return None
+    host_str = f"[{ip}]" if ip.version == 6 else str(ip)
+    return host_str, port, f"{host_str}:{port}"
+
+
+def _bubble_git_transport(remote, environment, *, gitconfig_path=None, env_map=None):
+    """When inside a Bubble sandbox, route GitHub fetches through Bubble's HTTP proxy."""
+    env_map = os.environ if env_map is None else env_map
+    if env_map.get("GH_CONFIG_DIR") != "/etc/bubble/gh":
+        return remote, environment
+    if not isinstance(remote, str) or not remote.startswith("https://github.com/"):
+        return remote, environment
+    cfg_path = pathlib.Path(gitconfig_path) if gitconfig_path is not None else pathlib.Path.home() / ".gitconfig"
+    if not cfg_path.is_file():
+        return remote, environment
+    cfg_env = repository_diff._git_env()
+    cfg_env["GIT_CONFIG_COUNT"] = "0"
+    if "HOME" in env_map:
+        cfg_env["HOME"] = env_map["HOME"]
+    try:
+        res = subprocess.run(
+            ["git", "config", "--file", str(cfg_path), "--includes", "--null",
+             "--get-regexp", r"^(url|http)\."],
+            capture_output=True,
+            env=cfg_env,
+            timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return remote, environment
+    if res.returncode != 0:
+        return remote, environment
+
+    url_endpoints = []
+    tokens = {}
+    for entry in res.stdout.split(b"\0"):
+        if b"\n" not in entry:
+            continue
+        raw_key, _, raw_val = entry.partition(b"\n")
+        key = raw_key.decode("utf-8", errors="replace")
+        val = raw_val.decode("utf-8", errors="replace").strip()
+        if key.startswith("url.") and key.endswith(".insteadof"):
+            sub = key[len("url."):-len(".insteadof")]
+            parsed = _parse_bubble_proxy_url(sub, expected_path="/git/")
+            if parsed is not None and val == "https://github.com/" and parsed[2] not in url_endpoints:
+                url_endpoints.append(parsed[2])
+        elif key.startswith("http.") and key.endswith(".extraheader"):
+            sub = key[len("http."):-len(".extraheader")]
+            parsed = _parse_bubble_proxy_url(sub, expected_path="/")
+            if parsed is None:
+                continue
+            hdr_name, sep, hdr_val = val.partition(":")
+            if sep == ":" and hdr_name.strip().lower() == "x-bubble-token":
+                tok = hdr_val.strip()
+                if 0 < len(tok) <= 4096 and all(33 <= ord(c) <= 126 for c in tok):
+                    tokens[parsed[2]] = tok
+
+    selected = next((ep for ep in url_endpoints if ep in tokens), None)
+    if selected is None:
+        return remote, environment
+
+    proxy_origin = f"http://{selected}/"
+    proxied_remote = f"http://{selected}/git/" + remote[len("https://github.com/"):]
+    git_env = repository_diff._git_env()
+    git_env.update(
+        GIT_NO_REPLACE_OBJECTS="1",
+        GIT_ATTR_NOSYSTEM="1",
+        GIT_NO_LAZY_FETCH="1",
+    )
+    settings = [
+        ("credential.helper", ""),
+        ("core.hooksPath", "/dev/null"),
+        ("core.attributesFile", "/dev/null"),
+        ("core.fsmonitor", "false"),
+        ("http.followRedirects", "false"),
+        ("fetch.fsckObjects", "true"),
+        ("protocol.allow", "never"),
+        ("protocol.http.allow", "always"),
+        (f"http.{proxy_origin}.extraheader", f"X-Bubble-Token: {tokens[selected]}"),
+    ]
+    git_env["GIT_CONFIG_COUNT"] = str(len(settings))
+    for index, (k, v) in enumerate(settings):
+        git_env[f"GIT_CONFIG_KEY_{index}"] = k
+        git_env[f"GIT_CONFIG_VALUE_{index}"] = v
+    return proxied_remote, git_env
+
+
+def _prepare_review_source(source, remote, head, merge_base, work, shared_trees=None):
     partial = work / "diff.txt.partial"
     cache = CACHE_DIR / 'git' / source.cache_key
+    fetch_remote, fetch_env = _bubble_git_transport(remote, source.git_environment())
     try:
         with partial.open('wb') as out:
-            paths = repository_diff.git_diff(source.repository.clone_url, merge_base, head,
+            paths = repository_diff.git_diff(fetch_remote, merge_base, head,
                                             diff_out=out, limit=None, fetch_limit=None,
                                             source_dir=work / 'code',
                                             cache_dir=cache,
-                                            environment=source.git_environment())
+                                            environment=fetch_env,
+                                            shared_trees=shared_trees)
         os.replace(partial, work / 'diff.txt')
         repository_diff.write_paths(work / 'paths.z', paths)
         print(f"Prepared source and diff: {merge_base[:12]}..{head[:12]}", file=sys.stderr)
@@ -515,8 +776,24 @@ def write_review_result(head, changed, **outcome):
         os.replace(tmp, path)
 
 
-def latest_scoreboard(comments):
-    """The newest completed scoreboard on the PR, at any head and by any poster, as
+def prior_board_signers(repo):
+    """Whose boards this run may take as a prior review: the merge gate's signers, listed on the
+    forge the PR lives on. None when they cannot be listed, and the run then takes no prior board:
+    a board the gate ignores must not stand in for a review, or lend its states to this one."""
+    try:
+        source = review_source(repo)
+        spec = scoreboard_signers.configured(source.repository.name)
+        if getattr(source, "api", None) is not None:
+            return scoreboard_signers.resolve_forgejo(source.api, spec)
+        return scoreboard_signers.resolve(spec)
+    except Exception as error:  # noqa: BLE001 - any failure costs only the reuse of a prior review
+        print(f"tauceti-review: scoreboard signers unavailable ({error}); taking no prior scoreboard",
+              file=sys.stderr)
+        return None
+
+
+def latest_scoreboard(comments, signers=frozenset({ANYONE})):
+    """The newest completed scoreboard on the PR that `signers` counts, at any head, as
     {comment_id, by, head_sha, states}; None if there is none. In-progress (init) boards carry no
     verdicts and are skipped. Duplicates merge_from_scoreboard's parsing: this CLI never imports the
     engine's modules (see PROVIDER_DOWN_EXIT above), only admission_policy's dependency-free
@@ -527,6 +804,8 @@ def latest_scoreboard(comments):
     for index, c in enumerate(comments):
         body = c.get("body") or ""
         if SCOREBOARD_MARKER not in body:
+            continue
+        if not signed(c, signers):
             continue
         metas = META_RE.findall(body)
         try:
@@ -542,7 +821,8 @@ def latest_scoreboard(comments):
         if best is None or key > best[0]:
             best = (key, {"comment_id": c.get("id"), "by": (c.get("user") or {}).get("login"),
                           "head_sha": meta["head_sha"], "states": meta["states"],
-                          **{k: meta[k] for k in ("replies_through", "rubrics_version") if k in meta}})
+                          **{k: meta[k] for k in ("replies_through", "rubrics_version", "merge_base_sha")
+                             if k in meta}})
     return best[1] if best else None
 
 
@@ -562,6 +842,22 @@ _CLEANUP_INSTALLED = False
 def _release_active_claims():
     while _ACTIVE_GIT_CLAIMS:
         _ACTIVE_GIT_CLAIMS.pop().release()
+
+
+def _keep_active_claims():
+    """Stop renewing this run's head leases but leave them in place, so they lapse at their TTL.
+
+    Used when a finished review's publication is retained for retry: until the retry lands, the
+    PR still shows an older scoreboard, and a released lease would let a peer review this head
+    again. The lease is cooperative and expires on its own (claim.sh `expires_at`), exactly as
+    when a holder dies, and `--recover-only` publishes the retained review without a lease."""
+    while _ACTIVE_GIT_CLAIMS:
+        claim = _ACTIVE_GIT_CLAIMS.pop()
+        claim.stop.set()
+        if claim.thread:
+            claim.thread.join(timeout=35)
+            claim.thread = None
+        claim.held = False
 
 
 def _install_claim_cleanup():
@@ -679,25 +975,30 @@ def preparation_step(name):
 def main():
     _install_claim_cleanup()
     phase = {'inference': False, 'preparing': False}
+    result = None
     with contextlib.ExitStack() as cleanup, contextlib.ExitStack() as leases:
         try:
-            return _main(cleanup, leases, phase)
+            result = _main(cleanup, leases, phase)
+            return result
         except repository_diff.PreparationUnavailable as error:
             print(f"tauceti-review: preparation unavailable before inference: {error}", file=sys.stderr)
             return PREPARATION_WAIT_EXIT
         except publication.PublicationPending as error:
             print(f"tauceti-review: {error}", file=sys.stderr)
-            return publication.PUBLICATION_WAIT_EXIT
+            result = publication.PUBLICATION_WAIT_EXIT
+            return result
         except publication.PublicationBlocked as error:
             print(f"tauceti-review: {error}", file=sys.stderr)
             return publication.PUBLICATION_BLOCKED_EXIT
         except ForgeError as error:
             print(f'tauceti-review: source unavailable ({type(error).__name__})', file=sys.stderr)
-            return publication.PUBLICATION_WAIT_EXIT if phase['inference'] else PREPARATION_WAIT_EXIT
+            result = publication.PUBLICATION_WAIT_EXIT if phase['inference'] else PREPARATION_WAIT_EXIT
+            return result
         except ValueError as error:
             if phase['inference']:
                 print(f'tauceti-review: rendered output retained ({type(error).__name__})', file=sys.stderr)
-                return publication.PUBLICATION_WAIT_EXIT
+                result = publication.PUBLICATION_WAIT_EXIT
+                return result
             if phase['preparing']:
                 print(f'tauceti-review: invalid preparation: {error}', file=sys.stderr)
                 return PREPARATION_WAIT_EXIT
@@ -716,10 +1017,16 @@ def main():
                 return PREPARATION_WAIT_EXIT
             if phase['inference']:
                 print(f'tauceti-review: rendered output retained ({type(error).__name__})', file=sys.stderr)
-                return publication.PUBLICATION_WAIT_EXIT
+                result = publication.PUBLICATION_WAIT_EXIT
+                return result
             raise
         finally:
-            _release_active_claims()
+            # A review rendered at this head but not yet published keeps its lease until the TTL,
+            # so peers do not repeat it while the PR still shows an older scoreboard.
+            if result == publication.PUBLICATION_WAIT_EXIT and phase['inference']:
+                _keep_active_claims()
+            else:
+                _release_active_claims()
 
 
 def _main(cleanup, leases, phase):
@@ -753,30 +1060,40 @@ def _main(cleanup, leases, phase):
                     help="post the scoreboard + per-rubric threads to the PR as you "
                          "(default: dry run — print the review, post nothing)")
     ap.add_argument("--reviewer", default="",
-                    help="restrict to these reviewers (comma-separated: claude, codex, kiro, sonnet, "
-                         "deepseek, minimax, grok). sonnet is the claude CLI pinned to Sonnet; "
-                         "deepseek/minimax/grok run an OpenRouter model through the `pi` agent and "
-                         "need `pi` on PATH + OPENROUTER_API_KEY. sonnet/deepseek/minimax/grok are "
-                         "kiro uses an exact --kiro-model and is explicit-only (never auto-drawn). "
-                         "Default: every auto-drawn reviewer you "
-                         "have available (claude, codex)")
+                    help="restrict to these reviewers (comma-separated: claude, codex, agy, kiro, sonnet, "
+                         "deepseek, minimax, grok). agy runs Antigravity CLI with an exact --agy-model "
+                         "on your subscription and is explicit-only (never auto-drawn); kiro uses an exact "
+                         "--kiro-model and is explicit-only; sonnet is the claude CLI pinned to Sonnet; "
+                         "deepseek/minimax/grok run OpenRouter models through `pi` + OPENROUTER_API_KEY. "
+                         "Default: every auto-drawn reviewer you have available (claude, codex)")
     ap.add_argument("--claude-model", default=os.environ.get("TAUCETI_CLAUDE_MODEL") or None,
                     help="exact direct-Claude model; overrides TAUCETI_CLAUDE_MODEL. "
                          "Unset: keep the selected engine's default. Model must be priced in "
                          "runner/prices.json (e.g. claude-fable-5-1)")
+    ap.add_argument("--agy-model", default=os.environ.get("TAUCETI_REVIEW_AGY_MODEL") or "gemini-pro-orchestrator-neon",
+                    help="exact Antigravity model (default: gemini-pro-orchestrator-neon; "
+                         "overrides TAUCETI_REVIEW_AGY_MODEL)")
     ap.add_argument("--kiro-model", default="gpt-5.6-sol",
                     help="exact Kiro model (default: gpt-5.6-sol; e.g. claude-opus-5)")
+    for name, who in (("claude", "direct-Claude and sonnet reviewers"), ("codex", "codex reviewer"),
+                      ("kiro", "Kiro reviewer")):
+        ap.add_argument(f"--{name}-effort", default=None, metavar="LEVEL",
+                        help=f"reasoning effort of the {who}, e.g. high. "
+                             "Unset: keep the selected engine's default")
     ap.add_argument("--no-mathlib", action="store_true",
                     help="skip fetching the pinned Mathlib source (faster; reuse checks weaker)")
     ap.add_argument("--roadmap-dir", default="",
-                    help="use a pre-staged roadmap tree (copied into the workspace) instead of cloning "
+                    help="use a pre-staged roadmap tree (read-only files hard-linked, others copied into "
+                         "the workspace) instead of cloning "
                          "--roadmap-repo. For sandboxes whose network can't reach a second repo "
                          "(e.g. a repo-scoped review bubble): stage the roadmap on the host and mount it.")
     ap.add_argument("--mathlib-dir", default="",
-                    help="use a pre-staged Mathlib source tree (copied into the workspace) instead of "
+                    help="use a pre-staged Mathlib source tree (staged like --roadmap-dir) instead of "
                          "fetching it. Same motivation as --roadmap-dir; ignored with --no-mathlib.")
     ap.add_argument("--mathlib-cache-dir", default=os.environ.get("TAUCETI_REVIEW_MATHLIB_CACHE", ""),
-                    help="optional shared immutable Mathlib source cache; private preparation on a miss")
+                    help="optional shared immutable source cache: exact Mathlib sources and snapshots of "
+                         "the reviewed repository's trees, hard-linked into workspaces; private "
+                         "preparation on a miss")
     ap.add_argument("--repo-dir", default="",
                     help="path to a TauCetiReview checkout (default: auto-detect / cached clone)")
     ap.add_argument("--workdir", default="", help="workspace dir (default: a fresh temp dir)")
@@ -846,10 +1163,21 @@ def _main(cleanup, leases, phase):
     if not a.kiro_model or a.kiro_model.lower().startswith("auto"):
         die(f"--kiro-model needs an exact model id, not Kiro Auto: {a.kiro_model!r}")
 
+    a.agy_model = (a.agy_model or "").strip()
+    if not a.agy_model or a.agy_model.lower().startswith("auto"):
+        die(f"--agy-model needs an exact model id, not Auto: {a.agy_model!r}")
+    if a.agy_model.lower() in {"claude-opus-4.8", "claude-opus-4-8"}:
+        die("--agy-model cannot select retired Claude Opus 4.8")
+
     # A whitespace-only TAUCETI_CLAUDE_MODEL is easy to produce from a CI variable and is
     # truthy, so normalise here rather than letting it reach the engine and fail as an
     # unpriced model only after workspace setup and the Mathlib fetch.
     a.claude_model = (a.claude_model or "").strip() or None
+
+    efforts = {f"--{name}-effort": getattr(a, f"{name}_effort") for name in ("claude", "codex", "kiro")}
+    for flag, level in efforts.items():
+        if level is not None and not re.fullmatch(r"[a-z]{1,16}", level):
+            die(f"{flag} needs one lowercase word such as 'high', not {level!r}")
 
     if a.recover_only:
         if not a.store or not a.workdir:
@@ -913,6 +1241,10 @@ def _main(cleanup, leases, phase):
     )
     if "kiro" in want and kiro_ok and "kiro" not in avail:
         avail.append("kiro")
+    # Antigravity (agy) is subscription-backed and explicit-only (never auto-drawn).
+    agy_ok = bool(shutil.which("agy")) and a.auth == "subscription"
+    if "agy" in want and agy_ok and "agy" not in avail:
+        avail.append("agy")
     # OpenRouter reviewers (DeepSeek/MiniMax/Grok, driven by the `pi` agent) are pay-per-token, so
     # they are NEVER drawn by default — they join the pool ONLY when you name them in --reviewer
     # (the budget gate: no auto-dispatch), and then only if `pi` and OPENROUTER_API_KEY are present.
@@ -921,7 +1253,7 @@ def _main(cleanup, leases, phase):
     if not avail:
         if a.auth == "subscription":
             die("need at least one of `claude` / `codex` on PATH (and logged in), an explicit "
-                "`--reviewer kiro` with `kiro-cli`, or `pi` + "
+                "`--reviewer agy` with `agy`, `--reviewer kiro` with `kiro-cli`, or `pi` + "
                 "OPENROUTER_API_KEY and `--reviewer deepseek|minimax` for an OpenRouter review. "
                 "Install the Claude Code and/or Codex CLI, or pass --auth api.")
         die("--auth api needs ANTHROPIC_API_KEY / OPENAI_API_KEY, or `pi` + OPENROUTER_API_KEY "
@@ -929,7 +1261,8 @@ def _main(cleanup, leases, phase):
     if want:
         avail = [p for p in avail if p in want]
         if not avail:
-            die(f"--reviewer {a.reviewer} matches none of the available reviewers (Kiro needs "
+            die(f"--reviewer {a.reviewer} matches none of the available reviewers (Antigravity needs "
+                "`agy` on PATH with --auth subscription; Kiro needs "
                 "`kiro-cli` and, for --auth api, KIRO_API_KEY; a DeepSeek/MiniMax reviewer needs "
                 "`pi` on PATH + OPENROUTER_API_KEY).")
     providers = ",".join(avail)
@@ -1018,11 +1351,18 @@ def _main(cleanup, leases, phase):
               file=sys.stderr)
     # Another reviewer's newest scoreboard, whose approvals the engine seeds as stale (♻️) where this
     # store has no verdict. Not for --fresh (start clean), --shadow (scratch) or manual (re-runs all).
+    # Comments read from the PR are filtered to the gate's signers; an operator-supplied publication
+    # backend returns only its own boards.
     prior_board = None
     if a.mode == "commit" and not (a.fresh or a.shadow):
         board_transport = publication.post.transport_for(a.repo, int(a.pr), head, {}, publication.post)
         trusted = getattr(board_transport, 'prior_board_comments', lambda: None)()
-        prior_board = latest_scoreboard((issue_comments(a.repo, a.pr) or []) if trusted is None else trusted)
+        if trusted is not None:
+            prior_board = latest_scoreboard(trusted)
+        else:
+            signers = prior_board_signers(a.repo)
+            if signers is not None:
+                prior_board = latest_scoreboard(issue_comments(a.repo, a.pr) or [], signers)
     prior_board_path = work / "prior_scoreboard.json"
     prior_board_path.write_text(json.dumps(prior_board or {}))
     if replies:
@@ -1050,7 +1390,8 @@ def _main(cleanup, leases, phase):
         if not merge_base:
             die(f"could not resolve the merge base of PR #{a.pr} ({base[:12]}...{head[:12]})")
         with preparation_step("exact Git source and diff"):
-            guards = tuple(prepare_review_source(a.repo, head, merge_base, work) or ())
+            guards = tuple(prepare_review_source(a.repo, head, merge_base, work, number=int(a.pr),
+                                                 shared_trees=a.mathlib_cache_dir or None) or ())
     except RuntimeError as error:
         if re.search(r"HTTP (?:404|422)|not our ref|unadvertised object", str(error), re.I):
             current, current_base = pr_ref_oids(a.repo, a.pr)
@@ -1062,7 +1403,7 @@ def _main(cleanup, leases, phase):
                 return HEAD_CHANGED_EXIT
             # A known current GitHub head can precede Git transport propagation.
             # Unknown/invalid comparisons keep the ordinary deterministic error.
-            if head in str(error) and re.search(r"not our ref|unadvertised object", str(error), re.I):
+            if unreachable_head(error, head):
                 raise repository_diff.PreparationUnavailable(str(error)) from error
         raise
     # CI's build-check conclusion for this head — GitHub's own result (trusted, not author input).
@@ -1084,9 +1425,12 @@ def _main(cleanup, leases, phase):
         if not a.keep and not a.workdir:
             shutil.rmtree(work, ignore_errors=True)
         return 0
-    meta = gh_json(a.repo, a.pr, "title,body")
+    meta = gh_json(a.repo, a.pr, "title,body,author")
     (work / "pr_desc.txt").write_text(
         f"# {meta.get('title','')}\n\n{meta.get('body','') or ''}\n")
+    if quality_pass_applies(a):
+        with preparation_step("quality-pass reports in comments"):
+            write_quality_pass_comments(a.repo, a.pr, work / "pr_desc.txt")
 
     # Reviewer workspace: PR source at head, roadmap, optional Mathlib source. No .git, no creds.
     if a.roadmap_dir:   # pre-staged (e.g. mounted into a network-restricted bubble); copy, don't clone
@@ -1096,6 +1440,8 @@ def _main(cleanup, leases, phase):
             run(["git", "clone", "-q", "--depth", "1", f"https://github.com/{a.roadmap_repo}",
                  str(work / "roadmap")], preparation=True)
         shutil.rmtree(work / "roadmap" / ".git", ignore_errors=True)
+    with preparation_step("target sections"):
+        prepare_target_sections(meta.get("body") or "", a, work, (meta.get("author") or {}).get("login"))
 
     mathlib_args = []
     if not a.no_mathlib and a.mathlib_dir:   # pre-staged Mathlib source; copy into the workspace
@@ -1158,6 +1504,7 @@ def _main(cleanup, leases, phase):
            "--ci-build", ci_build or "", "--auth", a.auth,
            *(["--require-claude-config-file"] if a.require_claude_config_file else []),
            "--providers", providers, "--daily-budget", "1000000", "--no-post",
+           "--agy-model", a.agy_model,
            "--kiro-model", a.kiro_model,
            "--scoreboard-file", str(work / "scoreboard.md"),
            "--threads-dir", str(work / "threads"), "--post-plan-file", str(plan),
@@ -1166,6 +1513,9 @@ def _main(cleanup, leases, phase):
         cmd += ["--claude-model", a.claude_model]
     if a.codex_model:
         cmd += ["--codex-model", a.codex_model]
+    for flag, level in efforts.items():
+        if level:
+            cmd += [flag, level]
     if a.rubrics:
         cmd += ["--rubrics", a.rubrics]
     print("\n=== running review (this calls claude/codex per rubric; takes a few minutes) ===\n",

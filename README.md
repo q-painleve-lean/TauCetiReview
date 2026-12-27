@@ -21,15 +21,21 @@ manual `/review` is exempt — it always re-reviews every rubric.)
 ## Rubrics
 
 Each agent's prompt is [`rubrics/_common.md`](rubrics/_common.md), then the pull request, then its
-angle file. Every rubric of a round starts with the same text, so Claude reviewers after the first
-read it from the prompt cache;
-see [`rubrics/README.md`](rubrics/README.md) for the list and which angles can block.
+angle file. Every rubric of a round starts with the same context and runs independently.
+A Claude reviewer gets the shared context as a first turn of its own, so the later rubrics of a
+round can read it from the prompt cache: while the cache entry is still live (five minutes since a
+rubric last started), with the pinned Claude Code release, and when more than one Claude rubric
+runs. See [`rubrics/README.md`](rubrics/README.md) for the list and
+which angles can block.
 
-## Reviewing it yourself
+## Reviewing as a member of the reviewers team
 
 Tau Ceti has a metered-API CI review workflow, but production review generation is currently
-disabled there to conserve that budget. Reviews instead come from the trusted operator-run worker
-and from ad hoc command-line runs. A trusted contributor can run the same engine on their **own
+disabled there to conserve that budget. Reviews instead come from the operator-run workers and from
+command-line runs by members of `@TauCetiProject/reviewers`. Only a scoreboard posted by a member of
+that team, or by one of the two review Apps, counts toward merging; anyone else's is ignored (see
+[SECURITY.md](SECURITY.md)). Membership is by invitation from the maintainers, so a contributor
+outside the team should not post reviews. A member runs the same engine on their **own
 Claude / Codex / Kiro subscription** with the `tauceti-review` CLI — no API bill. See
 [REVIEWING.md](REVIEWING.md):
 
@@ -39,8 +45,10 @@ uvx --from git+https://github.com/TauCetiProject/TauCetiReview tauceti-review 42
   --reviewer kiro --kiro-model gpt-5.6-sol
 ```
 
-With `--post`, the scoreboard comment is the live review verdict: Tau Ceti's auto-merge workflows
-read the newest marked comment and require it to name the current head. Uploading the detailed run
+With `--post`, a member's scoreboard comment is the live review verdict: the merge gate reads the
+newest marked comment posted by a signer and requires it to name the current head. Without `--post`
+the run prints its findings and posts nothing; anyone may use that as private feedback on their own
+PR, and it has no effect on merging. Uploading the detailed run
 records to TauCetiData is separate archival for analytics and provenance; it does not determine
 whether a posted review counts.
 
@@ -51,13 +59,12 @@ We A/B-test the reviews themselves, to measure and improve review quality. `judg
 same `(pr, head_sha, rubric)` — production vs a `--shadow` arm with a different model or
 rubric version — and has AI judges pick the better one, grounded in the actual checked-out
 code (a fluent hallucinated finding should lose to a terse real one), in both presentation
-orders, with a cross-family panel to dilute self-preference bias. Hard and audit-sampled
-cases escalate to human meta-reviewers via `label.py`. The judgments and decisions feed
-win-rates per model and rubric version, and judge–human agreement.
+orders, with a cross-family panel to dilute self-preference bias. The judges decide; there is
+no human meta-review step. The judgments feed win-rates per model and rubric version.
 
 So far: several thousand archived review runs, a few hundred A/B pairs, and over a thousand AI
-judgments across five judge models and three judge-prompt versions, plus a first round of human
-decisions and preliminary calibration. All of it lives in
+judgments across five judge models and three judge-prompt versions, plus an earlier round of
+human labels used for preliminary judge calibration. All of it lives in
 [TauCetiData](https://github.com/TauCetiProject/TauCetiData); see its `docs/` for the design.
 
 ## Costs
@@ -73,7 +80,7 @@ counts at the rate in effect on each run's date. See [runner/COSTS.md](runner/CO
 - `rubrics/` — the per-angle prompts (live).
 - `runner/` — the review engine (`review.py` + `post.py`) and the `tauceti-review` CLI (live).
 - `runner/costs.py` — the `tauceti-review-costs` analytics CLI (live).
-- `runner/prices.json` — model rates; every dispatchable model must be priced (CI-enforced in `tests/`). A model the table has not caught up with does not stop a review: it bills at the rates of the newest release on its own model line (`gpt-7-sol` at `gpt-6.1-sol`'s rates) and the run records `price_inherited`. `tauceti-review-costs` applies the same rule, so the reported cost matches what was billed. Each archived run is stamped with a `prices_sha` so its cost is auditable. TauCetiWorker vendors this file byte-identically for its own cost model, so rates are edited here and nowhere else.
+- `runner/prices.json` — model rates; every dispatchable model must be priced (CI-enforced in `tests/`). A model the table has not caught up with does not stop a review: it bills at the rates of the newest release on its own model line (`gpt-7-sol` at `gpt-6.2-sol`'s rates) and the run records `price_inherited`. `tauceti-review-costs` applies the same rule, so the reported cost matches what was billed. Each archived run is stamped with a `prices_sha` so its cost is auditable. TauCetiWorker vendors this file byte-identically for its own cost model, so rates are edited here and nowhere else.
 - The GitHub Actions workflows — reusable review and merge helpers plus `tests` (price coverage) —
   live. Tau Ceti's caller currently disables metered review generation, as described above.
 
