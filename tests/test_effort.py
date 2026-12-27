@@ -43,6 +43,15 @@ def after(argv, flag):
     return [argv[i + 1] for i, arg in enumerate(argv[:-1]) if arg == flag]
 
 
+def test_qpainleve_review_defaults():
+    claude = launched(reviewers.run_claude, "claude-opus-5-6", effort=pricing.CLAUDE_EFFORT)
+    assert after(claude, "--effort") == ["medium"]
+    codex = launched(reviewers.run_codex, "gpt-6.2-sol", effort=pricing.CODEX_EFFORT)
+    settings = [tomllib.loads(v) for v in after(codex, "-c") if v.startswith("model_reasoning_effort=")]
+    assert settings == [{"model_reasoning_effort": "medium"}]
+    assert pricing.KIRO_EFFORT == "high"
+
+
 def test_claude_is_launched_at_the_effort():
     assert after(launched(reviewers.run_claude, "claude-opus-5-5", effort="high"), "--effort") == ["high"]
     assert "--effort" not in launched(reviewers.run_claude, "claude-opus-5-5")

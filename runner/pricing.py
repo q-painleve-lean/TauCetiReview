@@ -27,8 +27,8 @@ AGY_MODEL = "gemini-pro-orchestrator-neon"
 # It is a request: a CLI may apply a lower level when the model lacks this one, without saying so,
 # so it is recorded and shown as requested. Antigravity model ids carry their tier and `pi`
 # exposes none, so those reviewers have no entry.
-CLAUDE_EFFORT = "high"
-CODEX_EFFORT = "high"
+CLAUDE_EFFORT = "medium"
+CODEX_EFFORT = "medium"
 KIRO_EFFORT = "high"
 
 # OpenRouter models driven through the `pi` agent (badlogic/pi-mono): a third reviewer
