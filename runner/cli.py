@@ -129,6 +129,34 @@ def stage_tree(src, dst, *, ignore_extra=()):
         die(f"failed to stage {src_p} -> {dst_p}: {e}")
 
 
+def prepare_qpainleve_reuse(repo, rubrics, work):
+    """Stage the PR's exact Tau Ceti dependency for QPainleve's reuse reviewer."""
+    if repo.lower() != "q-painleve-lean/qpainleve":
+        return
+    requested = [r.strip() for r in (rubrics or "").split(",") if r.strip()]
+    selected = requested or json.loads(os.environ.get("TAUCETI_RUBRICS") or "[]")
+    if selected and "reuse" not in selected:
+        return
+    manifest = work / "code/lake-manifest.json"
+    if manifest.is_symlink() or not manifest.is_file():
+        raise ValueError("QPainleve reuse requires a regular lake-manifest.json")
+    data = json.loads(manifest.read_text())
+    if not isinstance(data, dict) or not isinstance(data.get("packages"), list):
+        raise ValueError("Invalid QPainleve lake-manifest.json")
+    pins = [p for p in data["packages"] if isinstance(p, dict) and p.get("name") == "TauCeti"]
+    # The PR supplies only a commit id. Never fetch a URL or a refspec from its manifest.
+    url = "https://github.com/TauCetiProject/TauCeti"
+    if (len(pins) != 1 or pins[0].get("type") != "git"
+            or pins[0].get("url") not in (url, url + ".git")
+            or not isinstance(pins[0].get("rev"), str)
+            or not re.fullmatch(r"[0-9a-f]{40}", pins[0]["rev"])):
+        raise ValueError("QPainleve reuse requires one exact TauCetiProject/TauCeti pin")
+    rev = pins[0]["rev"]
+    with preparation_step(f"Tau Ceti source @ {rev[:12]}"):
+        repository_diff.git_diff(url, rev, rev, source_dir=work / "upstream",
+                                 cache_dir=CACHE_DIR / "git/qpainleve-tauceti", fetch_limit=None)
+
+
 def prepare_mathlib_source(manifest, destination, cache_dir):
     # Local review uses the fetched exact PR head; CI separately pins from the base
     # repository rather than trusting an attacker-controlled PR manifest.
@@ -1432,7 +1460,7 @@ def _main(cleanup, leases, phase):
         with preparation_step("quality-pass reports in comments"):
             write_quality_pass_comments(a.repo, a.pr, work / "pr_desc.txt")
 
-    # Reviewer workspace: PR source at head, roadmap, optional Mathlib source. No .git, no creds.
+    # Reviewer workspace: PR source, roadmap, pinned Tau Ceti for QPainleve reuse, optional Mathlib.
     if a.roadmap_dir:   # pre-staged (e.g. mounted into a network-restricted bubble); copy, don't clone
         stage_tree(a.roadmap_dir, work / "roadmap")
     else:
@@ -1443,6 +1471,7 @@ def _main(cleanup, leases, phase):
     with preparation_step("target sections"):
         prepare_target_sections(meta.get("body") or "", a, work, (meta.get("author") or {}).get("login"))
 
+    prepare_qpainleve_reuse(a.repo, a.rubrics, work)
     mathlib_args = []
     if not a.no_mathlib and a.mathlib_dir:   # pre-staged Mathlib source; copy into the workspace
         stage_tree(a.mathlib_dir, work / "mathlib",

@@ -21,6 +21,42 @@ from test_pr_diff import _fixture, _diff, _git
 from tauceti_tools.forge import Forge, ForgeError, RepositoryRef
 
 
+def test_qpainleve_reuse_stages_only_the_pinned_upstream():
+    repo = 'q-painleve-lean/QPainleve'
+    with tempfile.TemporaryDirectory() as d, patch.dict(os.environ, TAUCETI_RUBRICS='["reuse"]'):
+        work = pathlib.Path(d)
+        url, base, _, _ = _fixture(work)
+        (work / 'code').mkdir()
+        manifest = work / 'code/lake-manifest.json'
+        pin = dict(name='TauCeti', type='git', url='https://github.com/TauCetiProject/TauCeti', rev=base)
+        # These reviews need no dependency and must work without a manifest.
+        cli.prepare_qpainleve_reuse('other/project', 'reuse', work)
+        cli.prepare_qpainleve_reuse(repo, 'correctness', work)
+        with patch.dict(os.environ, TAUCETI_RUBRICS='["placement"]'):
+            cli.prepare_qpainleve_reuse(repo, '', work)
+        with patch.object(pr_diff, 'git_diff') as fetch:
+            for packages in ([], [pin, pin], [dict(pin, rev='main')], [dict(pin, url=url)]):
+                manifest.write_text(json.dumps({'packages': packages}))
+                try:
+                    cli.prepare_qpainleve_reuse(repo, 'reuse', work)
+                except ValueError:
+                    pass
+                else:
+                    raise AssertionError('accepted invalid dependency pin')
+            fetch.assert_not_called()
+        manifest.write_text(json.dumps({'packages': [pin]}))
+        real = pr_diff.git_diff
+
+        def local(remote, *args, **kwargs):
+            assert remote == pin['url'] and args == (base, base)
+            return real(url, *args, **kwargs)
+
+        with patch.object(cli, 'CACHE_DIR', work / 'cache'), patch.object(pr_diff, 'git_diff', local):
+            cli.prepare_qpainleve_reuse(repo, '', work)
+        assert (work / 'upstream/TauCeti/Gone.lean').is_file()
+        assert not (work / 'upstream/.git').exists()
+
+
 def test_same_fetch_supplies_exact_patch_paths_and_source():
     with tempfile.TemporaryDirectory() as d:
         root = pathlib.Path(d)
